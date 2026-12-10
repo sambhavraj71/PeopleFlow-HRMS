@@ -834,10 +834,12 @@ const gpsAttendance = async (action) => {
               {busy ? "Signing in..." : "Sign in"}
             </button>
           </form>
-          <p>Admin: sambhavraj83@gmail.com | Password: Admin@12345</p>
-          <p>Employee: sambha20raj@gmail.com | Password: Sambhav123</p>
-          <p>HR: sahil@gmail.com | Password: Sahil1234</p>
-
+          <div style={{ padding: "10px", background: "#f8fafc", borderRadius: "8px", fontSize: "13px" }}>
+            <h4 style={{ margin: "0 0 8px" }}>Demo Credentials for Review</h4>
+            <p>Admin: sambhavraj83@gmail.com | Admin@12345</p>
+            <p>Employee: sambha20raj@gmail.com | Sambhav123</p>
+            <p>HR: sahil@gmail.com | Sahil1234</p>
+          </div>
           
 
           {message && (
