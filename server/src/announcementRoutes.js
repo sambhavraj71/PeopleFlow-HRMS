@@ -80,27 +80,11 @@ const createNotifications = async (announcement) => {
 
   if (!users.length) return;
 
-  await Notification.bulkWrite(
-    users.map((user) => ({
-      updateOne: {
-        filter: {
-          recipient: user._id,
-          announcement: announcement._id
-        },
-        update: {
-          $setOnInsert: {
-            recipient: user._id,
-            announcement: announcement._id,
-            type: "announcement",
-            isRead: false,
-            readAt: null
-          }
-        },
-        upsert: true
-      }
-    })),
-    { ordered: false }
-  );
+  await Promise.all(users.map(user => Notification.updateOne(
+    { recipient: user._id, announcement: announcement._id },
+    { $setOnInsert: { recipient: user._id, announcement: announcement._id, type: "announcement", isRead: false, readAt: null } },
+    { upsert: true }
+  )));
 };
 
 router.post(

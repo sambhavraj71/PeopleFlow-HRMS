@@ -25,6 +25,7 @@ import "./style.css";
 import HRAnalytics from "./HRAnalytics.jsx";
 import Announcements from "./Announcements.jsx";
 import NotificationBell from "./NotificationBell.jsx";
+import Enterprise, { enterpriseNav } from "./Enterprise.jsx";
 
 const BASE =
   import.meta.env.VITE_API_URL || "http://localhost:5000/api";
@@ -102,6 +103,7 @@ function App() {
   const [employees, setEmployees] = useState([]);
   const [myShift, setMyShift] = useState(null);
   const [editingShift, setEditingShift] = useState(null);
+  const [editingPayroll, setEditingPayroll] = useState(null);
   const [documents, setDocuments] = useState([]);
   const [documentEmployees, setDocumentEmployees] = useState([]);
   const [documentFilter, setDocumentFilter] = useState("");
@@ -138,7 +140,7 @@ function App() {
 
   const refresh = async (target = page) => {
     try {
-      if (target === "Announcements" || target === "HR Analytics") return;
+      if (target === "Announcements" || target === "HR Analytics" || enterpriseNav.some(([label]) => label === target)) return;
 
       if (target === "Documents") {
         const [docs, people] = await Promise.all([
@@ -781,7 +783,8 @@ const gpsAttendance = async (action) => {
   ["Documents", FileText],
   ["Announcements", Megaphone],
   ["Leaves", CalendarDays],
-  ["Payroll", Wallet]
+  ["Payroll", Wallet],
+  ...enterpriseNav.filter(([, , restriction]) => restriction === "admin" ? user?.role === "admin" : !restriction || manager).map(([label, Icon]) => [label, Icon])
 ];
 
   // ==========================================
@@ -834,14 +837,6 @@ const gpsAttendance = async (action) => {
               {busy ? "Signing in..." : "Sign in"}
             </button>
           </form>
-          <div style={{ padding: "10px", background: "#f8fafc", borderRadius: "8px", fontSize: "13px" }}>
-            <h4 style={{ margin: "0 0 8px" }}>Demo Credentials for Review</h4>
-            <p>Admin: sambhavraj83@gmail.com | Admin@12345</p>
-            <p>Employee: sambha20raj@gmail.com | Sambhav123</p>
-            <p>HR: sahil@gmail.com | Sahil1234</p>
-          </div>
-          
-
           {message && (
             <div className="toast">{message}</div>
           )}
@@ -963,6 +958,8 @@ const gpsAttendance = async (action) => {
         />
         )}
 
+          {enterpriseNav.some(([label]) => label === page) && <Enterprise key={page} page={page} token={token} baseUrl={BASE} user={user} manager={manager} />}
+
           {page === "Announcements" && (
             <Announcements token={token} baseUrl={BASE} manager={manager} />
           )}
@@ -1057,6 +1054,17 @@ const gpsAttendance = async (action) => {
               <section className="panel">
                 <h3>Recent payroll</h3>
 
+                {editingPayroll && manager && <form className="form-grid" onSubmit={async e => {
+                  e.preventDefault(); const f = new FormData(e.currentTarget);
+                  try { await api("/payroll/"+editingPayroll._id,{method:"PATCH",body:JSON.stringify({allowances:Number(f.get("allowances")),bonus:Number(f.get("bonus")),deductions:Number(f.get("deductions"))})});setEditingPayroll(null);notify("Payroll updated");await refresh("Payroll"); }
+                  catch(err){notify(err.message);}
+                }}>
+                  <strong>Edit {editingPayroll.employee?.name}</strong>
+                  <label>Allowances<input name="allowances" type="number" min="0" step="0.01" defaultValue={editingPayroll.allowances} required/></label>
+                  <label>Bonus<input name="bonus" type="number" min="0" step="0.01" defaultValue={editingPayroll.bonus} required/></label>
+                  <label>Other deductions<input name="deductions" type="number" min="0" step="0.01" defaultValue={editingPayroll.deductions} required/></label>
+                  <button className="primary">Save draft</button><button type="button" className="secondary" onClick={()=>setEditingPayroll(null)}>Cancel</button>
+                </form>}
                 <div className="table-wrap">
                   <table>
                     <thead>
@@ -2192,8 +2200,9 @@ const gpsAttendance = async (action) => {
                                 Number(
                                   p.unpaidLeaveDeduction ||
                                     0
-                                )
+                                ) + Number(p.statutory?.total || 0)
                             )}
+                            {!!p.statutory?.total && <small className="subtext">PF {fmt(p.statutory.pfEmployee)} · ESI {fmt(p.statutory.esiEmployee)} · TDS {fmt(p.statutory.tds)} · PT {fmt(p.statutory.professionalTax)}</small>}
                           </td>
 
                           <td>
@@ -2218,7 +2227,7 @@ const gpsAttendance = async (action) => {
                                 Payslip
                               </button>
                             ) : manager ? (
-                              <button
+                              <div className="actions"><button type="button" className="small" onClick={()=>setEditingPayroll(p)}>Edit</button><button
                                 className="small green"
                                 disabled={busy}
                                 onClick={() =>
@@ -2228,7 +2237,7 @@ const gpsAttendance = async (action) => {
                                 }
                               >
                                 Approve
-                              </button>
+                              </button></div>
                             ) : (
                               "—"
                             )}

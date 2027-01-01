@@ -26,6 +26,11 @@ import {
   EmployeeDocument
 } from "./models.js";
 import { sendMail } from "./mailer.js";
+import { inCompany } from "./tenant.js";
+import { Company, Branch } from "./enterpriseModels.js";
+import { migrateLegacy, getPolicy, holidayDates } from "./companies.js";
+import { workingDays, statutoryAmounts } from "./businessRules.js";
+import { enterpriseRoutes, leaveBalances } from "./enterpriseRoutes.js";
 import {
   analyticsRouter,
   exportRouter
@@ -93,7 +98,7 @@ const __dirname = path.dirname(__filename);
 
 const DOCUMENT_STORAGE_DIR = path.resolve(
   __dirname,
-  "../private-documents"
+  process.env.DOCUMENT_STORAGE_DIR || "../private-documents"
 );
 
 const DOCUMENT_MAX_SIZE = 5 * 1024 * 1024;
@@ -283,6 +288,9 @@ const publicUser = (u) => ({
   joiningDate: u.joiningDate,
   baseSalary: u.baseSalary,
   shift: u.shift || null,
+  branch: u.branch || null,
+  company: u.company,
+  taxProfile: u.taxProfile,
   active: u.active
 });
 
@@ -310,16 +318,14 @@ const auth = wrap(async (req, res, next) => {
     });
   }
 
-  req.user = await User.findById(decoded.id)
-    .select("-passwordHash");
-
-  if (!req.user || !req.user.active) {
-    return res.status(401).json({
-      message: "Account disabled"
-    });
+  if (!mongoose.isValidObjectId(decoded.id)) return res.status(401).json({ message: "Invalid token" });
+  // Global lookup only to establish the verified account's tenant. Never trust a caller-supplied company ID.
+  const account = await User.collection.findOne({ _id: new mongoose.Types.ObjectId(decoded.id), active: true }, { projection: { passwordHash: 0 } });
+  if (!account?.company || !(await Company.exists({ _id: account.company, active: true }))) {
+    return res.status(401).json({ message: "Account or company disabled" });
   }
-
-  next();
+  req.user = { ...account, id: String(account._id) };
+  return inCompany(account.company, next);
 });
 
 const roles = (...allowed) => (req, res, next) =>
@@ -392,8 +398,15 @@ const haversineDistance = (
   );
 };
 
-const verifyGPS = (body) => {
-  if (!GPS_ENABLED) {
+const gpsFor = async user => {
+  const branch = user.branch ? await Branch.findById(user.branch) : null;
+  if (user.branch && (!branch || !branch.active)) throw Object.assign(new Error("Assigned branch is inactive; contact HR"), { status: 409 });
+  if (!branch && String(user.company) !== "000000000000000000000001") return { enabled: false };
+  return branch ? { enabled: branch.gpsEnabled, latitude: branch.latitude, longitude: branch.longitude, radius: branch.radius } :
+    { enabled: GPS_ENABLED, latitude: OFFICE_LATITUDE, longitude: OFFICE_LONGITUDE, radius: OFFICE_RADIUS };
+};
+const verifyGPS = (body, config) => {
+  if (!config.enabled) {
     return undefined;
   }
 
@@ -430,11 +443,11 @@ const verifyGPS = (body) => {
   const distance = haversineDistance(
     data.latitude,
     data.longitude,
-    OFFICE_LATITUDE,
-    OFFICE_LONGITUDE
+    config.latitude,
+    config.longitude
   );
 
-  if (distance > OFFICE_RADIUS) {
+  if (distance > config.radius) {
     const error = new Error(
       `You are outside the office attendance area. Distance: ${Math.round(distance)} meters.`
     );
@@ -455,7 +468,7 @@ const verifyGPS = (body) => {
 
 
 
-const shiftInputSchema = z.object({
+const shiftBaseSchema = z.object({
   name: z.string().trim().min(2).max(80),
   startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
@@ -463,7 +476,8 @@ const shiftInputSchema = z.object({
   breakMinutes: z.number().int().min(0).max(1440).default(60),
   overtimeEnabled: z.boolean().default(true),
   active: z.boolean().default(true)
-}).refine(
+});
+const shiftInputSchema = shiftBaseSchema.refine(
   (s) => s.startTime !== s.endTime,
   { message: "Start and end time cannot be identical" }
 ).refine(
@@ -678,13 +692,13 @@ app.post(
       req.body
     );
 
-    const user = await User.findOne({
+    const user = await User.collection.findOne({
       email: email.toLowerCase(),
       active: true
     });
 
     if (
-      !user ||
+      !user || !user.company || !(await Company.exists({ _id: user.company, active: true })) ||
       !(await bcrypt.compare(password, user.passwordHash))
     ) {
       return res.status(401).json({
@@ -693,7 +707,7 @@ app.post(
     }
 
     const token = jwt.sign(
-      { id: user.id },
+      { id: String(user._id) },
       process.env.JWT_SECRET,
       { expiresIn: "8h" }
     );
@@ -1294,7 +1308,7 @@ app.patch(
     }
 
     const patch = validate(
-      shiftInputSchema.partial(),
+      shiftBaseSchema.partial(),
       req.body
     );
 
@@ -1373,18 +1387,19 @@ app.patch(
 app.get(
   "/api/attendance/config",
   auth,
-  (req, res) => {
+  wrap(async (req, res) => {
+    const config = await gpsFor(req.user);
     res.json({
-      gpsEnabled: GPS_ENABLED,
-      officeRadiusMeters: GPS_ENABLED
-        ? OFFICE_RADIUS
+      gpsEnabled: config.enabled,
+      officeRadiusMeters: config.enabled
+        ? config.radius
         : null,
-      maxAccuracyMeters: GPS_ENABLED
+      maxAccuracyMeters: config.enabled
         ? GPS_MAX_ACCURACY
         : null,
       maxLocationAgeSeconds: GPS_MAX_AGE_MS / 1000
     });
-  }
+  })
 );
 
 
@@ -1459,7 +1474,7 @@ app.post(
       });
     }
 
-    const location = verifyGPS(req.body);
+    const location = verifyGPS(req.body, await gpsFor(req.user));
 
     const attendanceData = {
       employee: req.user.id,
@@ -1522,7 +1537,7 @@ app.post(
       });
     }
 
-    const location = verifyGPS(req.body);
+    const location = verifyGPS(req.body, await gpsFor(req.user));
 
     record.checkOut = now;
 
@@ -1583,13 +1598,13 @@ app.post(
       req.body
     );
 
-    const days = daysBetween(data.from, data.to);
+    const calendarDays = daysBetween(data.from, data.to);
 
     if (
       !validDate(data.from) ||
       !validDate(data.to) ||
-      days < 1 ||
-      days > 60
+      calendarDays < 1 ||
+      calendarDays > 60
     ) {
       return res.status(400).json({
         message:
@@ -1597,6 +1612,14 @@ app.post(
       });
     }
 
+    if (data.from.slice(0,4) !== data.to.slice(0,4)) return res.status(400).json({ message: "Split leave requests across calendar years" });
+    const policy = await getPolicy();
+    const days = workingDays(data.from, data.to, policy, await holidayDates(data.from, data.to));
+    if (!days) return res.status(400).json({ message: "No working days in selected range" });
+    if (data.type !== "unpaid") {
+      const balance = (await leaveBalances(req.user.id, data.from.slice(0,4))).find(x => x.type === data.type);
+      if (days > balance.remaining) return res.status(409).json({ message: "Insufficient leave balance" });
+    }
     const overlap = await Leave.exists({
       employee: req.user.id,
       status: { $in: ["pending", "approved"] },
@@ -1786,7 +1809,11 @@ app.post(
       req.body
     );
 
-    const { start, end, days } = monthRange(month);
+    const { start, end } = monthRange(month);
+    const policy = await getPolicy();
+    const holidays = await holidayDates(start, end);
+    const days = workingDays(start, end, policy, holidays);
+    if (!days) return res.status(400).json({ message: "No working days in this payroll month" });
 
     const employees = await User.find({
       active: true
@@ -1819,12 +1846,7 @@ app.post(
         leaves.reduce(
           (sum, leave) =>
             sum +
-            overlapDays(
-              leave.from,
-              leave.to,
-              start,
-              end
-            ),
+            workingDays(leave.from > start ? leave.from : start, leave.to < end ? leave.to : end, policy, holidays),
           0
         )
       );
@@ -1840,10 +1862,10 @@ app.post(
         cents(allowances) +
         cents(bonus);
 
-      const net =
-        gross -
-        unpaid -
-        cents(deductions);
+      const statutoryProfile = employee.taxProfile?.toObject?.() || employee.taxProfile || {};
+      const statutory = statutoryAmounts({ basic: currency(basic), gross: currency(gross), unpaidDeduction: currency(unpaid), policy, profile: statutoryProfile, month });
+      const net = gross - unpaid - cents(deductions) - cents(statutory.total);
+      if (net < 0) { skipped++; continue; }
 
       await Payroll.create({
         employee: employee.id,
@@ -1854,6 +1876,7 @@ app.post(
         deductions,
         unpaidLeaveDays: unpaidDays,
         unpaidLeaveDeduction: currency(unpaid),
+        statutory, statutoryProfile, statutoryPolicy: policy,
         gross: currency(gross),
         net: currency(net)
       });
@@ -1910,11 +1933,9 @@ app.patch(
       cents(payroll.bonus)
     );
 
-    payroll.net = currency(
-      cents(payroll.gross) -
-      cents(payroll.deductions) -
-      cents(payroll.unpaidLeaveDeduction)
-    );
+    payroll.statutory = statutoryAmounts({ basic: payroll.basic, gross: payroll.gross, unpaidDeduction: payroll.unpaidLeaveDeduction, policy: payroll.statutoryPolicy || {}, profile: payroll.statutoryProfile, month: payroll.month });
+    payroll.net = currency(cents(payroll.gross) - cents(payroll.deductions) - cents(payroll.unpaidLeaveDeduction) - cents(payroll.statutory.total));
+    if (payroll.net < 0) return res.status(400).json({ message: "Deductions exceed earnings" });
 
     await payroll.save();
 
@@ -2050,6 +2071,12 @@ app.get(
       "Unpaid leave deduction":
         payroll.unpaidLeaveDeduction,
       "Other deductions": payroll.deductions,
+      "Employee PF": payroll.statutory?.pfEmployee || 0,
+      "Employee ESI": payroll.statutory?.esiEmployee || 0,
+      "TDS": payroll.statutory?.tds || 0,
+      "Professional tax": payroll.statutory?.professionalTax || 0,
+      "Employer PF (not deducted)": payroll.statutory?.pfEmployer || 0,
+      "Employer ESI (not deducted)": payroll.statutory?.esiEmployer || 0,
       "Gross earnings": payroll.gross,
       "Net salary": payroll.net
     };
@@ -2133,6 +2160,7 @@ app.use(
   roles("admin", "hr"),
   analyticsRouter
 );
+app.use("/api", auth, enterpriseRoutes({ officeDate, calculateCheckIn, calculateCheckOut, shiftSnapshot, getCheckInShiftDate }));
 app.use("/api", auth, announcementRouter);
 
 app.use(
@@ -2169,7 +2197,7 @@ app.use((err, req, res, next) => {
 
   const status =
     err.status ||
-    (err.code === 11000 ? 409 : 500);
+    (err.code === 11000 ? 409 : err.name === "CastError" || err.name === "ValidationError" ? 400 : 500);
 
   res.status(status).json({
     message:
@@ -2187,9 +2215,11 @@ app.use((err, req, res, next) => {
 mongoose
   .connect(
     process.env.MONGO_URI ||
-      "mongodb://127.0.0.1:27017/peopleflow"
+      "mongodb://127.0.0.1:27017/peopleflow",
+    process.env.MONGO_DB_NAME ? { dbName: process.env.MONGO_DB_NAME } : {}
   )
-  .then(() => {
+  .then(async () => {
+    await migrateLegacy();
     console.log("MongoDB connected successfully");
 
     app.listen(PORT, () => {

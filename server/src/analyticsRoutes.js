@@ -610,6 +610,7 @@ function createExport(type, report) {
         "Employee", "Department", "Month",
         "Basic", "Allowances", "Bonus",
         "Deductions", "Unpaid Leave Deduction",
+        "Employee PF", "Employer PF", "Employee ESI", "Employer ESI", "TDS", "Professional Tax", "Statutory Deductions",
         "Gross", "Net", "Status"
       ],
       data.payroll.map(record => {
@@ -624,6 +625,7 @@ function createExport(type, report) {
           record.bonus,
           record.deductions,
           record.unpaidLeaveDeduction,
+          record.statutory?.pfEmployee || 0, record.statutory?.pfEmployer || 0, record.statutory?.esiEmployee || 0, record.statutory?.esiEmployer || 0, record.statutory?.tds || 0, record.statutory?.professionalTax || 0, record.statutory?.total || 0,
           record.gross,
           record.net,
           record.status

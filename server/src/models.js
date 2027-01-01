@@ -1,5 +1,6 @@
 
 import mongoose from "mongoose";
+import { tenantSchema } from "./tenant.js";
 
 const { Schema, model } = mongoose;
 
@@ -12,8 +13,7 @@ const shiftSchema = new Schema(
     name: {
       type: String,
       required: true,
-      trim: true,
-      unique: true
+      trim: true
     },
 
     startTime: {
@@ -55,6 +55,8 @@ const shiftSchema = new Schema(
   schemaOptions
 );
 
+shiftSchema.index({ company: 1, name: 1 }, { unique: true });
+shiftSchema.plugin(tenantSchema);
 export const Shift = model("Shift", shiftSchema);
 
 // ==============================
@@ -109,6 +111,9 @@ const userSchema = new Schema(
       min: 0
     },
 
+    hiredCandidate: { type: Schema.Types.ObjectId, ref: "Candidate", immutable: true },
+    branch: { type: Schema.Types.ObjectId, ref: "Branch", default: null },
+    taxProfile: { pfEnabled: { type: Boolean, default: true }, esiEnabled: { type: Boolean, default: true }, tdsMonthly: { type: Number, default: 0 }, professionalTax: { type: Number, default: 0 } },
     shift: {
       type: Schema.Types.ObjectId,
       ref: "Shift",
@@ -123,6 +128,7 @@ const userSchema = new Schema(
   schemaOptions
 );
 
+userSchema.plugin(tenantSchema);
 export const User = model("User", userSchema);
 
 
@@ -272,6 +278,8 @@ const attendanceSchema = new Schema(
       min: 0
     },
 
+    regularizedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    regularization: { type: Schema.Types.ObjectId, ref: "AttendanceCorrection" },
     notes: {
       type: String,
       default: ""
@@ -285,6 +293,7 @@ attendanceSchema.index(
   { unique: true }
 );
 
+attendanceSchema.plugin(tenantSchema);
 export const Attendance = model(
   "Attendance",
   attendanceSchema
@@ -343,6 +352,7 @@ const leaveSchema = new Schema(
   schemaOptions
 );
 
+leaveSchema.plugin(tenantSchema);
 export const Leave = model("Leave", leaveSchema);
 const payrollSchema = new Schema(
   {
@@ -377,6 +387,14 @@ const payrollSchema = new Schema(
       default: 0
     },
 
+    statutory: {
+      pfEmployee: { type: Number, default: 0 }, pfEmployer: { type: Number, default: 0 },
+      esiEmployee: { type: Number, default: 0 }, esiEmployer: { type: Number, default: 0 },
+      tds: { type: Number, default: 0 }, professionalTax: { type: Number, default: 0 },
+      total: { type: Number, default: 0 }
+    },
+    statutoryPolicy: { type: Schema.Types.Mixed, default: {} },
+    statutoryProfile: { type: Schema.Types.Mixed, default: {} },
     unpaidLeaveDays: {
       type: Number,
       default: 0
@@ -526,11 +544,13 @@ employeeDocumentSchema.index({
   createdAt: -1
 });
 
+employeeDocumentSchema.plugin(tenantSchema);
 export const EmployeeDocument = model(
   "EmployeeDocument",
   employeeDocumentSchema
 );
 
+payrollSchema.plugin(tenantSchema);
 export const Payroll = model("Payroll", payrollSchema);
 
 const announcementSchema = new Schema(
@@ -610,6 +630,7 @@ announcementSchema.index({
   department: 1
 });
 
+announcementSchema.plugin(tenantSchema);
 export const Announcement = model(
   "Announcement",
   announcementSchema
@@ -665,6 +686,7 @@ notificationSchema.index({
   createdAt: -1
 });
 
+notificationSchema.plugin(tenantSchema);
 export const Notification = model(
   "Notification",
   notificationSchema

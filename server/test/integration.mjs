@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import { User } from "../src/models.js";
+import { Company } from "../src/enterpriseModels.js";
+import { migrateLegacy } from "../src/companies.js";
+import { inCompany } from "../src/tenant.js";
+if (!process.env.TEST_MONGO_URI) throw Error("Set TEST_MONGO_URI to a disposable MongoDB server");
+const dbName = "peopleflow_test_" + Date.now();
+const port = Number(process.env.TEST_PORT || 5199);
+const base = "http://127.0.0.1:"+port+"/api";
+const pwd = "IntegrationTest@1234";
+let child;
+async function req(path,token,method="GET",body,expected=200) {
+  const response = await fetch(base+path,{method,headers:{...(token?{Authorization:"Bearer "+token}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  const data = await response.json();
+  assert.equal(response.status,expected,method+" "+path+" "+JSON.stringify(data));
+  return data;
+}
+const login = async email => (await req("/auth/login",null,"POST",{email,password:pwd})).token;
+try {
+  await mongoose.connect(process.env.TEST_MONGO_URI,{dbName});
+  await migrateLegacy();
+  for (const slug of ["alpha","beta"]) {
+    const co=await Company.create({name:slug,slug});
+    await inCompany(co._id, async()=>User.create({name:slug+" admin",email:slug+"@example.test",passwordHash:await bcrypt.hash(pwd,10),role:"admin"}));
+  }
+  await mongoose.disconnect();
+  child=spawn(process.execPath,["src/index.js"],{env:{...process.env,PORT:String(port),MONGO_URI:process.env.TEST_MONGO_URI,MONGO_DB_NAME:dbName,JWT_SECRET:"integration-test-secret-at-least-thirty-two-characters",GPS_ATTENDANCE_ENABLED:"false",SMTP_HOST:"",SMTP_USER:"",SMTP_PASS:"",HR_AI_API_KEY:""},stdio:["ignore","pipe","pipe"]});
+  let output="";child.stdout.on("data",b=>output+=b);child.stderr.on("data",b=>output+=b);
+  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(base+"/health")).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,200));}
+  assert.ok(ready,"API startup failed: "+output);
+  const a=await login("alpha@example.test"), b=await login("beta@example.test");
+  const employee=await req("/employees",a,"POST",{name:"Alice",email:"alice@example.test",password:pwd,baseSalary:20000},201);
+  const e=await login("alice@example.test");
+  assert.equal((await req("/employees",b)).some(x=>x.id===employee.id),false);
+  await req("/employees/"+employee.id,b,"PATCH",{name:"Cross tenant"},404);
+  await req("/employees",e,"GET",undefined,403);
+  const shift={name:"Office",startTime:"09:00",endTime:"18:00",breakMinutes:60};
+  const s=await req("/shifts",a,"POST",shift,201);await req("/shifts",b,"POST",shift,201);
+  await req("/shifts/"+s._id,a,"PATCH",{graceMinutes:15});
+  const branch=await req("/branches",a,"POST",{name:"Central",code:"HQ",gpsEnabled:false,active:true},201);
+  await req("/employees/"+employee.id+"/branch",a,"PATCH",{branch:branch._id});
+  await req("/employees/"+employee.id+"/branch",b,"PATCH",{branch:branch._id},404);
+  await req("/branches/"+branch._id,b,"PATCH",{name:"Bad",code:"HQ"},404);
+  const ws=await req("/workspace",a);
+  await req("/workspace",a,"PATCH",{name:"Alpha",policy:{...ws.policy,payrollEnabled:true,payrollEffectiveMonth:"2026-01",payrollNote:"Illustrative integration test only",pfEmployeeRate:10,pfEmployerRate:9,pfWageCeiling:15000,esiEmployeeRate:1,esiEmployerRate:3,esiWageCeiling:25000}});
+  await req("/employees/"+employee.id+"/tax-profile",a,"PATCH",{pfEnabled:true,esiEnabled:true,tdsMonthly:100,professionalTax:50});
+  await req("/holidays",a,"POST",{date:"2026-12-25",name:"Holiday"},201);
+  assert.equal((await req("/holidays?year=2026",b)).length,0);
+  const leave=await req("/leaves",e,"POST",{type:"annual",from:"2026-12-25",to:"2026-12-29",reason:"Test leave"},201);
+  assert.equal(leave.days,2);
+  await req("/leaves/"+leave._id+"/status",a,"PATCH",{status:"approved"});
+  assert.equal((await req("/leave-balances?year=2026",e)).find(x=>x.type==="annual").approved,2);
+  const correction=await req("/attendance-corrections",e,"POST",{date:"2026-12-28",checkIn:"2026-12-28T09:00:00+05:30",checkOut:"2026-12-28T18:00:00+05:30",reason:"Missed punch"},201);
+  await req("/attendance-corrections/"+correction._id,b,"PATCH",{status:"approved",reviewNote:"No"},404);
+  await req("/attendance-corrections/"+correction._id,a,"PATCH",{status:"approved",reviewNote:"Verified"});
+  assert.equal((await req("/attendance?month=2026-12",e))[0].workingMinutes,540);
+  await req("/payroll/generate",a,"POST",{month:"2026-12"});
+  const payroll=(await req("/payroll?month=2026-12",a)).find(x=>x.employee._id===employee.id);
+  assert.equal(payroll.statutory.total,1850);
+  assert.equal(payroll.net,18150);
+  await req("/payroll/"+payroll._id+"/approve",a,"POST",{});
+  assert.equal((await req("/payroll?month=2026-12",e)).length,1);
+  const job=await req("/jobs",a,"POST",{title:"Engineer",department:"IT",description:"Build applications",branch:branch._id},201);
+  const candidate=await req("/candidates",a,"POST",{job:job._id,name:"Applicant",email:"candidate@example.test"},201);
+  await req("/candidates/"+candidate._id,a,"PATCH",{status:"interview",interviewAt:"2027-01-05T10:00:00+05:30"});
+  assert.equal((await req("/jobs",b)).length,0);
+  await req("/candidates/"+candidate._id,a,"PATCH",{status:"hired"});
+  const hire=await req("/candidates/"+candidate._id+"/convert",a,"POST",{password:pwd,designation:"Engineer",baseSalary:25000},201);
+  assert.ok(hire.employee);
+  assert.ok(await login("candidate@example.test"));
+  await req("/candidates/"+candidate._id+"/convert",a,"POST",{password:pwd,designation:"Engineer",baseSalary:25000},409);
+  const off=await req("/lifecycle",a,"POST",{employee:hire.employee,type:"offboarding",dueDate:"2027-01-08",tasks:["Return equipment"]},201);
+  await req("/lifecycle/"+off._id+"/task",a,"PATCH",{task:off.tasks[0]._id,done:true});
+  await req("/lifecycle/"+off._id+"/complete",a,"PATCH",{});
+  await req("/auth/login",null,"POST",{email:"candidate@example.test",password:pwd},401);
+  const lifecycle=await req("/lifecycle",a,"POST",{employee:employee.id,type:"onboarding",dueDate:"2027-01-08",tasks:["Welcome","Training"]},201);
+  for(const task of lifecycle.tasks) await req("/lifecycle/"+lifecycle._id+"/task",e,"PATCH",{task:task._id,done:true});
+  await req("/lifecycle/"+lifecycle._id+"/complete",a,"PATCH",{});
+  const goal=await req("/performance",a,"POST",{employee:employee.id,period:"Q1",goal:"Improve response time",metric:"Response time",target:"2 hours"},201);
+  await req("/performance/"+goal._id+"/progress",e,"PATCH",{progress:100,selfComment:"Done",submit:true});
+  await req("/performance/"+goal._id+"/review",a,"PATCH",{rating:5,managerComment:"Excellent"});
+  await req("/assistant",e,"POST",{question:"What is my leave balance?"});
+  await req("/announcements",a,"POST",{title:"Hello",content:"Company only message",status:"published"},201);
+  assert.equal((await req("/notifications/unread-count",e)).count,1);
+  assert.equal((await req("/announcements",b)).length,0);
+  await req("/analytics/overview?month=2026-12",a);
+  const slip=await fetch(base+"/payroll/"+payroll._id+"/payslip",{headers:{Authorization:"Bearer "+e}});
+  assert.equal(slip.status,200);assert.equal((await slip.text()).slice(0,5),"%PDF-");
+  const csv=await fetch(base+"/reports/export?type=payroll&month=2026-12",{headers:{Authorization:"Bearer "+a}});
+  assert.equal(csv.status,200);assert.match(await csv.text(),/Employee PF/);
+  await req("/branches/"+branch._id,a,"PATCH",{name:"Central",code:"HQ",active:true,gpsEnabled:true,latitude:20,longitude:85,radius:200});
+  assert.equal((await req("/attendance/config",e)).gpsEnabled,true);
+  await req("/attendance/check-in",e,"POST",{latitude:21,longitude:85,accuracy:5,capturedAt:Date.now()},403);
+  await req("/attendance/check-in",e,"POST",{latitude:20,longitude:85,accuracy:5,capturedAt:Date.now()},201);
+  await req("/attendance/check-out",e,"POST",{latitude:20,longitude:85,accuracy:5,capturedAt:Date.now()});
+  console.log("PASS: tenant isolation, shift edit, branches, holidays, balances, attendance corrections, payroll, ATS, lifecycle, performance, assistant, notifications, analytics");
+} finally {
+  if(child){child.kill();await once(child,"exit").catch(()=>{});}
+  await mongoose.connect(process.env.TEST_MONGO_URI,{dbName});await mongoose.connection.dropDatabase();await mongoose.disconnect();
+}
