@@ -81,7 +81,30 @@ export async function storeFile(buffer,company,category) {
       throw Error("Storage verification failed");
     }
     return storageKey;
-  } catch { throw fail(502,"Cloud storage upload failed. Please try again or contact the administrator."); }
+  } catch (error) {
+      const message = String(error?.message || "");
+
+      const reason =
+        /Storage verification failed/i.test(message)
+          ? "Storage verification failed"
+          : /signature|api.key|unauthorized|authentication/i.test(message)
+          ? "Cloudinary authentication failed"
+          : /timeout|timed out/i.test(message)
+          ? "Cloudinary connection timeout"
+          : /public.id|resource.type/i.test(message)
+          ? "Invalid storage parameters"
+          : "Cloudinary request failed";
+
+      console.error("Cloudinary upload error:", {
+        reason,
+        status: error?.http_code || error?.status || null
+      });
+
+      throw fail(
+        502,
+        "Cloud storage upload failed. Please try again or contact the administrator."
+      );
+    }
 }
 export async function readFile(storageKey) {
   if (storageKey.startsWith("cloudinary:")) {
