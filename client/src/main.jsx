@@ -26,6 +26,7 @@ import HRAnalytics from "./HRAnalytics.jsx";
 import Announcements from "./Announcements.jsx";
 import NotificationBell from "./NotificationBell.jsx";
 import Enterprise, { enterpriseNav } from "./Enterprise.jsx";
+import PublicCareers from "./PublicCareers.jsx";
 
 const BASE =
   import.meta.env.VITE_API_URL || "http://localhost:5000/api";
@@ -51,6 +52,12 @@ const formatMinutes = (value) => {
 };
 
 function App() {
+  const [publicHash,setPublicHash] = useState(() => window.location.hash);
+  useEffect(() => {
+    const change = () => setPublicHash(window.location.hash);
+    window.addEventListener("hashchange",change);
+    return () => window.removeEventListener("hashchange",change);
+  },[]);
   const [token, setToken] = useState(
     localStorage.getItem("pf_token") || ""
   );
@@ -791,6 +798,8 @@ const gpsAttendance = async (action) => {
   // LOGIN PAGE
   // ==========================================
 
+  const publicView = publicHash === "#about" ? "about" : /^#openings(?:\/[a-f0-9]{24})?$/.test(publicHash) ? "openings" : null;
+  if(publicView) return <PublicCareers view={publicView} jobId={publicHash.split("/")[1]||""} baseUrl={BASE} signedIn={!!token}/>;
   if (!token) {
     return (
       <div className="login-bg">
@@ -837,6 +846,10 @@ const gpsAttendance = async (action) => {
               {busy ? "Signing in..." : "Sign in"}
             </button>
           </form>
+          <div className="public-login-links">
+            <a href="#about">Start without login</a>
+            <a href="#openings">Openings <span aria-hidden="true">↗</span></a>
+          </div>
           {message && (
             <div className="toast">{message}</div>
           )}

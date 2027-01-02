@@ -36,3 +36,11 @@
 .sidebar nav { overflow-y:auto; flex:1; min-height:0; scrollbar-width:thin; }
 .sidebar .side-label { margin-top:20px; }
 @media(max-width:600px) { .enterprise-form { grid-template-columns:1fr; } .enterprise-metrics { grid-template-columns:1fr; } .enterprise-card-head,.enterprise-top { flex-wrap:wrap; } }
+.candidate-filter{display:flex;align-items:center;gap:10px;font-size:13px;font-weight:650;color:#56637d;margin:12px 0}
+.candidate-filter select{max-width:320px}
+.ats-cell{min-width:110px;display:grid;gap:5px;justify-items:start}
+.ats-cell .enterprise-meter{width:100%;margin:0}
+.ats-details .ats-score{font-size:28px;font-weight:800;color:#5265d6;margin:0}
+.ats-skills{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0 12px}
+.ats-skills span{background:#e8edfb;border:1px solid #dce4f5;border-radius:6px;padding:5px 9px;font-size:12px}
+a.small{text-decoration:none}

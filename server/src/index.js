@@ -2,10 +2,7 @@
 import "dotenv/config";
 import PDFDocument from "pdfkit";
 import multer from "multer";
-import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import express from "express";
 import mongoose from "mongoose";
 import cors from "cors";
@@ -26,7 +23,9 @@ import {
   EmployeeDocument
 } from "./models.js";
 import { sendMail } from "./mailer.js";
-import { inCompany } from "./tenant.js";
+import { inCompany, companyId } from "./tenant.js";
+import { storeFile, readFile, removeFile, MAX_FILE_BYTES, downloadFile } from "./fileStorage.js";
+import { publicCareers } from "./publicCareers.js";
 import { Company, Branch } from "./enterpriseModels.js";
 import { migrateLegacy, getPolicy, holidayDates } from "./companies.js";
 import { workingDays, statutoryAmounts } from "./businessRules.js";
@@ -93,15 +92,7 @@ if (GPS_ENABLED) {
 }
 
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const DOCUMENT_STORAGE_DIR = path.resolve(
-  __dirname,
-  process.env.DOCUMENT_STORAGE_DIR || "../private-documents"
-);
-
-const DOCUMENT_MAX_SIZE = 5 * 1024 * 1024;
+const DOCUMENT_MAX_SIZE = MAX_FILE_BYTES;
 
 const allowedDocumentTypes = {
   "application/pdf": ".pdf",
@@ -204,6 +195,7 @@ function safeDocument(document) {
 
 
 const app = express();
+if (process.env.TRUST_PROXY === "1") app.set("trust proxy",1);
 
 app.use(helmet());
 
@@ -958,25 +950,7 @@ app.post(
       });
     }
 
-    await fs.mkdir(DOCUMENT_STORAGE_DIR, {
-      recursive: true,
-      mode: 0o700
-    });
-
-    const storageKey =
-      randomUUID() + allowedDocumentTypes[detectedType];
-
-    const filePath = path.join(
-      DOCUMENT_STORAGE_DIR,
-      storageKey
-    );
-
-    await fs.writeFile(
-      filePath,
-      req.file.buffer,
-      { flag: "wx", mode: 0o600 }
-    );
-
+    const storageKey = await storeFile(req.file.buffer,companyId(),"employee-documents");
     let document;
 
     try {
@@ -993,7 +967,7 @@ app.post(
         uploadedBy: req.user.id
       });
     } catch (error) {
-      await fs.unlink(filePath).catch(() => {});
+      await removeFile(storageKey).catch(() => console.error("Document upload cleanup failed"));
       throw error;
     }
 
@@ -1085,56 +1059,8 @@ app.get(
       });
     }
 
-    const filePath = path.join(
-      DOCUMENT_STORAGE_DIR,
-      path.basename(document.storageKey)
-    );
-
-    let file;
-
-    try {
-      file = await fs.readFile(filePath);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        return res.status(404).json({
-          message: "Stored file not found"
-        });
-      }
-
-      throw error;
-    }
-
-    res.setHeader(
-      "Content-Type",
-      document.mimeType
-    );
-
-    res.setHeader(
-      "Content-Length",
-      file.length
-    );
-
-    res.setHeader(
-      "Cache-Control",
-      "no-store"
-    );
-
-    res.setHeader(
-      "X-Content-Type-Options",
-      "nosniff"
-    );
-
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'none'; sandbox"
-    );
-
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="document-${document.id}${allowedDocumentTypes[document.mimeType]}"`
-    );
-
-    res.send(file);
+    const file = await readFile(document.storageKey);
+    downloadFile(res,file,document.mimeType,"document-"+document.id+allowedDocumentTypes[document.mimeType]);
   })
 );
 
@@ -1235,24 +1161,8 @@ app.delete(
       });
     }
 
-    const filePath = path.join(
-      DOCUMENT_STORAGE_DIR,
-      path.basename(document.storageKey)
-    );
-
-    await EmployeeDocument.deleteOne({
-      _id: document._id
-    });
-
-    await fs.unlink(filePath).catch((error) => {
-      if (error.code !== "ENOENT") {
-        console.error(
-          "Document cleanup failed:",
-          error.message
-        );
-      }
-    });
-
+    await removeFile(document.storageKey);
+    await EmployeeDocument.deleteOne({_id:document._id});
     res.json({
       message: "Document deleted successfully"
     });
@@ -2160,6 +2070,7 @@ app.use(
   roles("admin", "hr"),
   analyticsRouter
 );
+app.use("/api/public", publicCareers());
 app.use("/api", auth, enterpriseRoutes({ officeDate, calculateCheckIn, calculateCheckOut, shiftSnapshot, getCheckInShiftDate }));
 app.use("/api", auth, announcementRouter);
 

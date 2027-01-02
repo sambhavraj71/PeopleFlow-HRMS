@@ -57,6 +57,9 @@ export default function Enterprise({ page, token, baseUrl, user, manager }) {
   const [employeeId, setEmployeeId] = useState("");
   const [editing, setEditing] = useState(null);
   const [converting, setConverting] = useState(null);
+  const [jobEditing,setJobEditing] = useState(null);
+  const [candidateFilter,setCandidateFilter] = useState("");
+  const [scoreDetails,setScoreDetails] = useState(null);
   const [question, setQuestion] = useState("");
   const [chat, setChat] = useState([]);
   const request = useCallback(async (path, method="GET", body) => {
@@ -84,7 +87,7 @@ export default function Enterprise({ page, token, baseUrl, user, manager }) {
   async function mutate(path, method, body, success = "Saved") {
     if (busy) return;
     setBusy(true); setError(""); setMessage("");
-    try { const result = await request(path,method,body); setMessage(result.message || success); setEditing(null); setConverting(null); await load(); }
+    try { const result = await request(path,method,body); setMessage(result.message || success); setEditing(null); setConverting(null); setJobEditing(null); setScoreDetails(null); await load(); }
     catch(e) { setError(e.message); } finally { setBusy(false); }
   }
   const policy = data.workspace?.policy || {};
@@ -101,6 +104,23 @@ export default function Enterprise({ page, token, baseUrl, user, manager }) {
     F("payrollNote","Verified policy / source / approval note","textarea",{required:false,maxLength:1000})
   ];
   const button = (label,onClick,cls="small") => <button type="button" className={cls} disabled={busy} onClick={onClick}>{label}</button>;
+  const jobFields = [F("title","Job title"),F("department","Department"),branchField,
+    F("employmentType","Employment type","select",{options:["Full-time","Part-time","Internship","Contract"].map(v=>({value:v,label:v}))}),
+    F("location","Location / remote","text",{required:false}),
+    F("description","Job description","textarea"),F("requiredSkills","Required job-related skills (comma or line separated)","textarea",{required:false,maxLength:2400}),
+    F("preferredSkills","Preferred job-related skills (comma or line separated)","textarea",{required:false,maxLength:2400}),
+    F("published","Publish on public Openings page","checkbox")];
+  const splitSkills = v => v.split(/[,\n]/).map(s=>s.trim()).filter(Boolean);
+  async function downloadResume(c) {
+    setError("");
+    try {
+      const r=await fetch(baseUrl+"/candidates/"+c._id+"/resume",{headers:{Authorization:"Bearer "+token}});
+      if(!r.ok) {const e=await r.json().catch(()=>({}));throw Error(e.message||"Resume download failed");}
+      const url=URL.createObjectURL(await r.blob());const a=document.createElement("a");a.href=url;a.download=c.resumeFileName||"resume.pdf";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setError(e.message);}
+  }
+  const visibleCandidates=(data.candidates||[]).filter(c=>!candidateFilter||asId(c.job)===candidateFilter);
+  function atsStatus(c) {return c.ats?.status==="scored" ? c.ats.score+"/100" : c.ats?.status==="manual_review"?"Manual review":c.ats?.status==="criteria_missing"?"No criteria":"Not scored";}
   const shortEmployee = rows => rows.map(e => ({ value: asId(e), label: e.name }));
   if (loading && !data.workspace) return <Panel title="Loading workspace"><p>Loading…</p>{error && <p role="alert">{error}</p>}</Panel>;
   return <div className="enterprise">
@@ -125,11 +145,29 @@ export default function Enterprise({ page, token, baseUrl, user, manager }) {
       </Panel>
     </>}
     {page === "Recruitment" && manager && <>
-      <Panel title="Create job opening"><Fields key={data.jobs?.length||0} fields={[F("title","Job title"),F("department","Department"),branchField,F("description","Job description","textarea")]} busy={busy} label="Create opening" submit={d=>mutate("/jobs","POST",{...d,branch:d.branch||null})}/></Panel>
-      <Panel title="Job openings"><Records rows={data.jobs||[]} columns={[["Title",x=>x.title],["Department",x=>x.department],["Branch",x=>x.branch?.name||"All"],["Status",x=><Tag value={x.status}/>]]} action={x=>button(x.status==="open"?"Close":"Reopen",()=>mutate("/jobs/"+x._id,"PATCH",{status:x.status==="open"?"closed":"open"}))}/></Panel>
+      <Panel title={jobEditing?"Edit job opening":"Create job opening"} detail="Published open jobs appear on the public Openings page. Add measurable, role-related skills for consistent resume matching. Do not add personal attributes as criteria.">
+        <Fields key={jobEditing?jobEditing._id+":"+jobEditing.updatedAt:"new-"+(data.jobs?.length||0)} initial={jobEditing?{...jobEditing,branch:asId(jobEditing.branch),requiredSkills:(jobEditing.requiredSkills||[]).join(", "),preferredSkills:(jobEditing.preferredSkills||[]).join(", ")}:{published:true,employmentType:"Full-time"}} fields={jobFields}
+          busy={busy} label={jobEditing?"Update opening":"Create opening"} submit={d=>mutate(jobEditing?"/jobs/"+jobEditing._id:"/jobs",jobEditing?"PATCH":"POST",{...d,branch:d.branch||null,requiredSkills:splitSkills(d.requiredSkills),preferredSkills:splitSkills(d.preferredSkills)})}/>
+        {jobEditing&&button("Cancel edit",()=>setJobEditing(null))}
+      </Panel>
+      <Panel title="Job openings" detail="Only published, open jobs are publicly visible. Closing or unpublishing removes the opening from public applications.">
+        <Records rows={data.jobs||[]} columns={[["Title",x=>x.title],["Department",x=>x.department],["Branch",x=>x.branch?.name||"All"],["Required skills",x=>(x.requiredSkills||[]).join(", ")||"—"],["Visibility",x=>x.published&&x.status==="open"?"Public":"Internal"],["Status",x=><Tag value={x.status}/>]]}
+          action={x=><div className="actions">{button("Edit",()=>setJobEditing(x))}{button(x.status==="open"?"Close":"Reopen",()=>mutate("/jobs/"+x._id,"PATCH",{status:x.status==="open"?"closed":"open"}))}{x.published&&x.status==="open"&&<a className="small" href={"#openings/"+x._id} target="_blank" rel="noreferrer">View public</a>}</div>}/>
+      </Panel>
       <Panel title="Add candidate"><Fields key={data.candidates?.length||0} fields={[F("job","Opening","select",{options:options((data.jobs||[]).filter(x=>x.status==="open"),x=>x.title)}),F("name","Candidate name"),F("email","Email","email"),F("phone","Phone","tel",{required:false}),F("notes","Notes","textarea",{required:false})]} busy={busy} label="Add candidate" submit={d=>mutate("/candidates","POST",d)}/></Panel>
-      <Panel title="Candidate pipeline"><div className="pipeline">{["applied","screening","interview","offer","hired","rejected"].map(s=><article key={s}><span>{s}</span><strong>{(data.candidates||[]).filter(c=>c.status===s).length}</strong></article>)}</div>
-        <Records rows={data.candidates||[]} columns={[["Candidate",x=>x.name],["Email",x=>x.email],["Opening",x=>x.job?.title],["Stage",x=><Tag value={x.status}/>],["Interview",x=>displayDate(x.interviewAt)]]} action={x=><div className="actions">{!x.convertedEmployee&&button("Update",()=>setEditing(x))}{x.status==="hired"&&!x.convertedEmployee&&button("Create employee",()=>setConverting(x))}{x.convertedEmployee&&<Tag value="completed"/>}</div>}/>
+      <Panel title="Candidate pipeline" detail="ATS score shows explicit job-skill evidence in the submitted PDF only. It is not an assessment of a person's suitability; review every application manually.">
+        <label className="candidate-filter">Filter by opening<select value={candidateFilter} onChange={e=>{setCandidateFilter(e.target.value);setScoreDetails(null);}}><option value="">All openings</option>{(data.jobs||[]).map(x=><option key={x._id} value={x._id}>{x.title}</option>)}</select></label>
+        <div className="pipeline">{["applied","screening","interview","offer","hired","rejected"].map(s=><article key={s}><span>{s}</span><strong>{visibleCandidates.filter(c=>c.status===s).length}</strong></article>)}</div>
+        <Records rows={visibleCandidates} columns={[["Candidate",x=>x.name],["Email",x=>x.email],["Opening",x=>x.job?.title],["Source",x=>x.source==="public"?"Public application":"HR-added"],["Stage",x=><Tag value={x.status}/>],["ATS match",x=><div className="ats-cell"><strong>{atsStatus(x)}</strong>{x.ats?.status==="scored"&&<div className="enterprise-meter"><i style={{width:x.ats.score+"%"}}/></div>}{x.ats&&button("Details",()=>setScoreDetails(x))}</div>],["Resume",x=>x.resumeFileName?button("Download PDF",()=>downloadResume(x)):"—"],["Interview",x=>displayDate(x.interviewAt)]]}
+          action={x=><div className="actions">{!x.convertedEmployee&&button("Update",()=>setEditing(x))}{x.resumeFileName&&button("Recheck match",()=>mutate("/candidates/"+x._id+"/recheck","POST",{}))}{x.status==="hired"&&!x.convertedEmployee&&button("Create employee",()=>setConverting(x))}{!x.convertedEmployee&&button("Delete",()=>{if(window.confirm("Delete application and its stored resume?"))mutate("/candidates/"+x._id,"DELETE");})}{x.convertedEmployee&&<Tag value="completed"/>}</div>}/>
+        {scoreDetails&&<div className="enterprise-edit ats-details"><div className="enterprise-card-head"><h4>Resume match · {scoreDetails.name}</h4>{button("Close",()=>setScoreDetails(null))}</div>
+          <p className="ats-score">{atsStatus(scoreDetails)}</p>
+          {scoreDetails.ats?.status==="scored"?<>
+            <p>Required skills carry 80% when preferred skills are specified, otherwise 100%. Preferred skills carry the remaining 20%. The score is not a hiring decision.</p>
+            {[["Matched required",scoreDetails.ats.matchedRequired],["Not found in resume",scoreDetails.ats.missingRequired],["Matched preferred",scoreDetails.ats.matchedPreferred],["Preferred not found",scoreDetails.ats.missingPreferred]].map(([label,items])=><div key={label}><strong>{label}</strong><div className="ats-skills">{items?.length?items.map(s=><span key={s}>{s}</span>):<span>None</span>}</div></div>)}
+          </>:<p>{scoreDetails.ats?.status==="manual_review"?"PDF text could not be read reliably. Review the original resume manually.":"Set clear job criteria and recheck the uploaded resume."}</p>}
+          <small className="muted">Checked {displayDate(scoreDetails.ats?.checkedAt)} · {scoreDetails.ats?.version||"skills-v1"}</small>
+        </div>}
         {editing && <div className="enterprise-edit"><h4>Update {editing.name}</h4><Fields key={editing._id} initial={{status:editing.status,notes:editing.notes||"",interviewAt:editing.interviewAt?new Date(new Date(editing.interviewAt).getTime()-new Date(editing.interviewAt).getTimezoneOffset()*60000).toISOString().slice(0,16):""}} fields={[F("status","Stage","select",{options:statusOptions(["applied","screening","interview","offer","hired","rejected"])}),F("notes","Notes","textarea",{required:false}),F("interviewAt","Interview time","datetime-local",{required:false})]} busy={busy} submit={d=>mutate("/candidates/"+editing._id,"PATCH",{...d,interviewAt:d.interviewAt?toIso(d.interviewAt):null})}/>{button("Cancel",()=>setEditing(null))}</div>}
         {converting && <div className="enterprise-edit"><h4>Create employee account · {converting.name}</h4><Fields key={converting._id} fields={[F("designation","Designation"),F("baseSalary","Monthly base salary (₹)","number",{min:0}),F("password","Initial password (12+ characters)","password",{maxLength:72})]} busy={busy} label="Create employee" submit={d=>mutate("/candidates/"+converting._id+"/convert","POST",d)}/>{button("Cancel",()=>setConverting(null))}</div>}
       </Panel>

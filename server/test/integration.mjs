@@ -3,6 +3,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
+import PDFDocument from "pdfkit";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { User } from "../src/models.js";
 import { Company } from "../src/enterpriseModels.js";
 import { migrateLegacy } from "../src/companies.js";
@@ -13,6 +18,18 @@ const port = Number(process.env.TEST_PORT || 5199);
 const base = "http://127.0.0.1:"+port+"/api";
 const pwd = "IntegrationTest@1234";
 let child;
+const files=await mkdtemp(path.join(tmpdir(),"pf-integration-files-"));
+async function makePdf(text) {
+  const p=new PDFDocument(), chunks=[];
+  const done=new Promise(resolve=>{p.on("data",c=>chunks.push(c));p.on("end",()=>resolve(Buffer.concat(chunks)));});
+  p.text(text);p.end();return done;
+}
+async function multipart(route,token,fields,fileField,bytes,status) {
+  const form=new FormData();for(const [k,v] of Object.entries(fields))form.append(k,v);
+  form.append(fileField,new Blob([bytes],{type:"application/pdf"}),"resume.pdf");
+  const response=await fetch(base+route,{method:"POST",headers:token?{Authorization:"Bearer "+token}:{},body:form});
+  const result=await response.json();assert.equal(response.status,status,route+" "+JSON.stringify(result));return result;
+}
 async function req(path,token,method="GET",body,expected=200) {
   const response = await fetch(base+path,{method,headers:{...(token?{Authorization:"Bearer "+token}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
   const data = await response.json();
@@ -28,7 +45,7 @@ try {
     await inCompany(co._id, async()=>User.create({name:slug+" admin",email:slug+"@example.test",passwordHash:await bcrypt.hash(pwd,10),role:"admin"}));
   }
   await mongoose.disconnect();
-  child=spawn(process.execPath,["src/index.js"],{env:{...process.env,PORT:String(port),MONGO_URI:process.env.TEST_MONGO_URI,MONGO_DB_NAME:dbName,JWT_SECRET:"integration-test-secret-at-least-thirty-two-characters",GPS_ATTENDANCE_ENABLED:"false",SMTP_HOST:"",SMTP_USER:"",SMTP_PASS:"",HR_AI_API_KEY:""},stdio:["ignore","pipe","pipe"]});
+  child=spawn(process.execPath,["src/index.js"],{env:{...process.env,PORT:String(port),MONGO_URI:process.env.TEST_MONGO_URI,MONGO_DB_NAME:dbName,JWT_SECRET:"integration-test-secret-at-least-thirty-two-characters",GPS_ATTENDANCE_ENABLED:"false",SMTP_HOST:"",SMTP_USER:"",SMTP_PASS:"",HR_AI_API_KEY:"",NODE_ENV:"test",FILE_STORAGE_DRIVER:"local",FILE_ENCRYPTION_KEY:randomBytes(32).toString("base64"),DOCUMENT_STORAGE_DIR:files},stdio:["ignore","pipe","pipe"]});
   let output="";child.stdout.on("data",b=>output+=b);child.stderr.on("data",b=>output+=b);
   let ready=false;for(let i=0;i<100;i++){try{if((await fetch(base+"/health")).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,200));}
   assert.ok(ready,"API startup failed: "+output);
@@ -65,9 +82,40 @@ try {
   await req("/payroll/"+payroll._id+"/approve",a,"POST",{});
   assert.equal((await req("/payroll?month=2026-12",e)).length,1);
   const job=await req("/jobs",a,"POST",{title:"Engineer",department:"IT",description:"Build applications",branch:branch._id},201);
+  // New public posting; older openings remain internal until explicitly published.
+  assert.equal((await req("/public/openings",null)).length,0);
+  await req("/jobs/"+job._id,a,"PATCH",{published:true,requiredSkills:["React","Node.js","Java"],preferredSkills:["MongoDB"],employmentType:"Full-time",location:"Remote"});
+  await req("/jobs",b,"POST",{title:"Internal B",department:"IT",description:"Private opening"},201);
+  const publicList=await req("/public/openings",null);
+  assert.equal(publicList.length,1);assert.equal(publicList[0].companyName,"Alpha");assert.equal(publicList[0].company,undefined);
+  const pdf=await makePdf("Experienced in ReactJS and Node JS. Built a MongoDB project.");
+  await multipart("/public/openings/"+job._id+"/apply",null,{name:"Public applicant",email:"public@example.test",consent:"true"},"resume",pdf,201);
+  await multipart("/public/openings/"+job._id+"/apply",null,{name:"Duplicate",email:"public@example.test",consent:"true"},"resume",pdf,409);
+  const external=(await req("/candidates",a)).find(c=>c.email==="public@example.test");
+  assert.equal(external.source,"public");assert.equal(external.ats.score,73);assert.equal(external.resumeStorageKey,undefined);
+  assert.equal((await req("/candidates",b)).length,0);
+  await req("/candidates",e,"GET",undefined,403);
+  const resume=await fetch(base+"/candidates/"+external._id+"/resume",{headers:{Authorization:"Bearer "+a}});
+  assert.equal(resume.status,200);assert.deepEqual(Buffer.from(await resume.arrayBuffer()),pdf);
+  await req("/candidates/"+external._id+"/resume",b,"GET",undefined,404);
+  await req("/candidates/"+external._id+"/resume",e,"GET",undefined,403);
+  await req("/jobs/"+job._id,a,"PATCH",{requiredSkills:["React","Node.js"],preferredSkills:["MongoDB"]});
+  await req("/candidates/"+external._id+"/recheck",a,"POST",{});
+  assert.equal((await req("/candidates",a)).find(c=>c._id===external._id).ats.score,100);
+  await req("/jobs/"+job._id,a,"PATCH",{status:"closed"});
+  assert.equal((await req("/public/openings",null)).length,0);
+  await multipart("/public/openings/"+job._id+"/apply",null,{name:"Late",email:"late@example.test",consent:"true"},"resume",pdf,404);
+  await req("/jobs/"+job._id,a,"PATCH",{status:"open"});
+  const doc=await multipart("/documents/upload",e,{documentType:"resume",title:"Test file"},"file",pdf,201);
+  const attachment=await fetch(base+"/documents/"+doc.document._id+"/file",{headers:{Authorization:"Bearer "+e}});
+  assert.equal(attachment.status,200);assert.deepEqual(Buffer.from(await attachment.arrayBuffer()),pdf);
+  await req("/documents/"+doc.document._id+"/file",b,"GET",undefined,404);
+  await req("/documents/"+doc.document._id,e,"DELETE");
+  await req("/candidates/"+external._id,a,"DELETE");
+  await req("/candidates/"+external._id+"/resume",a,"GET",undefined,404);
   const candidate=await req("/candidates",a,"POST",{job:job._id,name:"Applicant",email:"candidate@example.test"},201);
   await req("/candidates/"+candidate._id,a,"PATCH",{status:"interview",interviewAt:"2027-01-05T10:00:00+05:30"});
-  assert.equal((await req("/jobs",b)).length,0);
+  assert.equal((await req("/jobs",b)).some(x=>x._id===job._id),false);
   await req("/candidates/"+candidate._id,a,"PATCH",{status:"hired"});
   const hire=await req("/candidates/"+candidate._id+"/convert",a,"POST",{password:pwd,designation:"Engineer",baseSalary:25000},201);
   assert.ok(hire.employee);
@@ -97,8 +145,8 @@ try {
   await req("/attendance/check-in",e,"POST",{latitude:21,longitude:85,accuracy:5,capturedAt:Date.now()},403);
   await req("/attendance/check-in",e,"POST",{latitude:20,longitude:85,accuracy:5,capturedAt:Date.now()},201);
   await req("/attendance/check-out",e,"POST",{latitude:20,longitude:85,accuracy:5,capturedAt:Date.now()});
-  console.log("PASS: tenant isolation, shift edit, branches, holidays, balances, attendance corrections, payroll, ATS, lifecycle, performance, assistant, notifications, analytics");
+  console.log("PASS: all HR modules, public recruitment, skill matching, resume access, encrypted document storage, tenant isolation");
 } finally {
   if(child){child.kill();await once(child,"exit").catch(()=>{});}
-  await mongoose.connect(process.env.TEST_MONGO_URI,{dbName});await mongoose.connection.dropDatabase();await mongoose.disconnect();
+  await mongoose.connect(process.env.TEST_MONGO_URI,{dbName});await mongoose.connection.dropDatabase();await mongoose.disconnect();await rm(files,{recursive:true,force:true});
 }

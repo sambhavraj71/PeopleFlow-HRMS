@@ -24,10 +24,16 @@ export const AttendanceCorrection = make("AttendanceCorrection", {
 }, [[{ company: 1, employee: 1, date: 1, status: 1 }, { unique: true, partialFilterExpression: { status: "pending" } }]]);
 export const Job = make("Job", {
   title: String, department: String, branch: ref("Branch", false), description: String,
+  requiredSkills: {type:[String],default:[]}, preferredSkills: {type:[String],default:[]},
+  employmentType: {type:String,enum:["Full-time","Part-time","Internship","Contract"],default:"Full-time"},
+  location: {type:String,default:""}, published: {type:Boolean,default:false,index:true},
   status: { type: String, enum: ["open", "closed"], default: "open" }
 });
 export const Candidate = make("Candidate", {
   job: ref("Job"), name: String, email: String, phone: String, notes: String,
+  source: {type:String,enum:["manual","public"],default:"manual"}, consentAt: Date,
+  resumeStorageKey: {type:String,select:false}, resumeFileName:String, resumeSize:Number,
+  ats: {type:Schema.Types.Mixed,default:null},
   convertedEmployee: ref("User", false), interviewAt: Date, status: { type: String, enum: ["applied", "screening", "interview", "offer", "hired", "rejected"], default: "applied" }
 }, [[{ company: 1, job: 1, email: 1 }, { unique: true }]]);
 export const Lifecycle = make("Lifecycle", {

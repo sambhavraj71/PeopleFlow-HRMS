@@ -8,6 +8,8 @@ import { Company, Branch, Holiday, AttendanceCorrection, Job, Candidate, Lifecyc
 import { companyId } from "./tenant.js";
 import { getPolicy, holidayDates } from "./companies.js";
 import { validDate, workingDays } from "./businessRules.js";
+import { normalizedSkills, extractResume, matchResume } from "./ats.js";
+import { readFile, removeFile, downloadFile } from "./fileStorage.js";
 
 const text = (max = 200) => z.string().trim().min(1).max(max);
 const date = z.string().refine(validDate, "Invalid date");
@@ -142,20 +144,62 @@ export function enterpriseRoutes({ officeDate, calculateCheckIn, calculateCheckO
       await AttendanceCorrection.updateOne({ _id: c._id, status: "processing" }, { $set: { status: "pending" } }); throw e;
     }
   }));
-  r.get("/jobs", requireManager, handle(async (req,res) => res.json(await list(Job).populate("branch", "name code"))));
-  r.post("/jobs", requireManager, handle(async (req,res) => {
-    const data = parse(z.object({ title: text(), department: text(), description: text(5000), branch: id.nullable().optional() }), req.body);
-    if (data.branch && !(await find(Branch, data.branch)).active) fail(400,"Branch inactive");
+  const jobInput=z.object({title:text(),department:text(),description:text(5000),branch:id.nullable().optional(),
+    requiredSkills:z.array(text(80)).max(30).optional(),preferredSkills:z.array(text(80)).max(30).optional(),
+    employmentType:z.enum(["Full-time","Part-time","Internship","Contract"]).optional(),location:z.string().trim().max(150).optional(),
+    published:z.boolean().optional()});
+  const cleanJob=async(data,previous={})=>{
+    const merged={...previous,...data};
+    if(merged.branch&&!(await find(Branch,String(merged.branch))).active)fail(400,"Branch inactive");
+    merged.requiredSkills=normalizedSkills(merged.requiredSkills);
+    merged.preferredSkills=normalizedSkills(merged.preferredSkills);
+    if(merged.published&&!merged.requiredSkills.length)fail(400,"Add at least one role-specific required skill before publishing");
+    return merged;
+  };
+  r.get("/jobs",requireManager,handle(async(req,res)=>res.json(await list(Job).populate("branch","name code"))));
+  r.post("/jobs",requireManager,handle(async(req,res)=>{
+    const data=await cleanJob(parse(jobInput,req.body));
     res.status(201).json(await Job.create(data));
   }));
-  r.patch("/jobs/:id", requireManager, handle(async (req,res) => {
-    const job = await find(Job, req.params.id); job.status = parse(z.enum(["open","closed"]), req.body.status); await job.save(); res.json(job);
+  r.patch("/jobs/:id",requireManager,handle(async(req,res)=>{
+    const job=await find(Job,req.params.id);
+    const data=parse(jobInput.partial().extend({status:z.enum(["open","closed"]).optional()}),req.body);
+    const {status,...changes}=data;
+    if(Object.keys(changes).length){
+      const previous={title:job.title,department:job.department,description:job.description,branch:job.branch,requiredSkills:job.requiredSkills,preferredSkills:job.preferredSkills,employmentType:job.employmentType,location:job.location,published:job.published};
+      Object.assign(job,await cleanJob(changes,previous));
+    }
+    if(status)job.status=status;
+    if(job.published&&!job.requiredSkills.length)fail(400,"Add required skills before publishing");
+    await job.save();res.json(job);
   }));
   r.get("/candidates", requireManager, handle(async (req,res) => res.json(await list(Candidate).populate("job", "title department"))));
   r.post("/candidates", requireManager, handle(async (req,res) => {
     const d = parse(z.object({ job: id, name: text(), email: z.string().email().max(254), phone: z.string().max(50).optional(), notes: z.string().max(2000).optional() }), req.body);
     if ((await find(Job, d.job)).status !== "open") fail(400, "Job is closed");
     res.status(201).json(await Candidate.create({ ...d, email: d.email.toLowerCase() }));
+  }));
+  r.get("/candidates/:id/resume",requireManager,handle(async(req,res)=>{
+    const c=await Candidate.findById(safeId(req.params.id)).select("+resumeStorageKey");
+    if(!c||!c.resumeStorageKey)fail(404,"Resume not found");
+    const bytes=await readFile(c.resumeStorageKey);
+    downloadFile(res,bytes,"application/pdf","resume-"+c.id+".pdf");
+  }));
+  r.post("/candidates/:id/recheck",requireManager,handle(async(req,res)=>{
+    const c=await Candidate.findById(safeId(req.params.id)).select("+resumeStorageKey");
+    if(!c||!c.resumeStorageKey)fail(404,"Resume not found");
+    const job=await find(Job,String(c.job));
+    const bytes=await readFile(c.resumeStorageKey);
+    c.ats=matchResume(await extractResume(bytes),job.requiredSkills,job.preferredSkills);
+    await c.save();res.json({message:"Resume match refreshed",ats:c.ats});
+  }));
+  r.delete("/candidates/:id",requireManager,handle(async(req,res)=>{
+    const c=await Candidate.findById(safeId(req.params.id)).select("+resumeStorageKey");
+    if(!c)fail(404,"Candidate not found");
+    if(c.convertedEmployee)fail(409,"Converted employee record cannot be removed here");
+    if(c.resumeStorageKey)await removeFile(c.resumeStorageKey);
+    await Candidate.deleteOne({_id:c._id});
+    res.json({message:"Application and its resume removed"});
   }));
   r.patch("/candidates/:id", requireManager, handle(async (req,res) => {
     const d = parse(z.object({ status: z.enum(["applied","screening","interview","offer","hired","rejected"]), notes: z.string().max(2000).optional(), interviewAt: z.string().datetime({ offset: true }).nullable().optional() }), req.body);
